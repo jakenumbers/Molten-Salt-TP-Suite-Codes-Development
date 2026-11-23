@@ -44,6 +44,24 @@ element = lru_cache(maxsize=None)(_mendeleev_element)
 PDF_CACHE_VERSION = 1
 
 
+def _normalize_image_formats(image_formats):
+    """Normalize a user-friendly image format selection to a format tuple."""
+    if isinstance(image_formats, str):
+        key = image_formats.strip().lower()
+        aliases = {
+            'both': ('png', 'pdf'), 'all': ('png', 'pdf'),
+            'png': ('png',), 'pdf': ('pdf',),
+        }
+        if key in aliases:
+            return aliases[key]
+        image_formats = [part.strip().lower() for part in key.split(',')]
+
+    formats = tuple(dict.fromkeys(str(fmt).strip().lower() for fmt in image_formats))
+    if not formats or any(fmt not in {'png', 'pdf'} for fmt in formats):
+        raise ValueError("image_formats must be 'png', 'pdf', 'both', or an iterable of 'png'/'pdf'.")
+    return formats
+
+
 # ==========================================
 # Ion polarizability database (Å³)
 # ==========================================
@@ -140,44 +158,15 @@ class MoltenSaltPDF:
 
     def __init__(self, prepared_csv, comp_str, source, temp, scl_bc,
                  vdos_method='gaussian', b_ph_factors=None, b_ph_modifier='1',
-                 l_ref_modifier='base', density=None):
+                 l_ref_modifier='base', density=None, image_formats='both'):
         self.original_comp_str = comp_str
         self.source = source
         self.temp = temp
         self.scl_bc = scl_bc
         self.density = density  # optional bulk mass density in g/cm³
         self.vdos_method = vdos_method  # 'gaussian' or 'pmf'
-        modifier_keys = {
-            '1': '1', 'b_ph_1': '1', 'none': '1', 'unmodified': '1',
-            '0': '0', 'b_ph_0': '0',
-            'lc': 'Lc', 'l_classical': 'Lc', 'b_ph_lc': 'Lc',
-            'lq': 'Lq', 'l_quantum': 'Lq', 'b_ph_lq': 'Lq',
-            'oa': 'Oa', 'o_anion': 'Oa', 'o_anion_csv': 'Oa', 'b_ph_oa': 'Oa',
-        }
-        modifier = str(b_ph_modifier).strip().lower()
-        if modifier not in modifier_keys:
-            raise ValueError(f"Unknown b_ph_modifier {b_ph_modifier!r}; choose '1', '0', 'L_classical', 'L_quantum', or 'O_anion'.")
-        self.b_ph_modifier = modifier_keys[modifier]
-
-        lref_keys = {
-            'base': 'base', '1': 'base', '1a': 'base',
-            'wsq': 'WSq', 'r_wsq': 'WSq', 'screening': 'WSq',
-            'alpha': 'alpha', 'l_alpha': 'alpha', 'polar': 'alpha', 'polarizability': 'alpha',
-            'cage': 'cage', 'l_cage': 'cage', 'pmf': 'cage',
-        }
-        lref_mod = str(l_ref_modifier).strip().lower()
-        if lref_mod not in lref_keys:
-            raise ValueError(f"Unknown l_ref_modifier {l_ref_modifier!r}; choose 'base', 'WSq', 'alpha', or 'cage'.")
-        self.l_ref_modifier = lref_keys[lref_mod]
-
-        # b_PH factor selection
-        # Valid factors: 'vdos', 'coordination', 'polarizability'
-        # Default: {'vdos'} — VDOS overlap only (matches previous behavior)
-        # Empty set / None: original concentration-only b_PH
-        if b_ph_factors is None:
-            self.b_ph_factors = {'vdos'}
-        else:
-            self.b_ph_factors = set(b_ph_factors)
+        self.image_formats = _normalize_image_formats(image_formats)
+        self.configure_analysis_options(b_ph_factors, b_ph_modifier, l_ref_modifier)
 
         # Parse composition
         self.fractions, self.ion_counts, self.comp = parse_composition(comp_str)
@@ -195,6 +184,7 @@ class MoltenSaltPDF:
         self._reduced_mass_cache = {}
         self._fundamental_frequency_cache = {}
         self._vdos_cache = {}
+        self._mfpt_cage_cache = {}
         self._formal_valences_cache = None
         self._number_density_cache = None
 
@@ -221,6 +211,46 @@ class MoltenSaltPDF:
 
         # Anion polarizability factor
         self.polarizability_factor = self._calculate_polarizability_factor()
+
+    def configure_analysis_options(self, b_ph_factors=None, b_ph_modifier='1',
+                                   l_ref_modifier='base'):
+        """Apply a reusable set of analysis settings to an already loaded PDF."""
+        modifier_keys = {
+            '1': '1', 'b_ph_1': '1', 'none': '1', 'unmodified': '1',
+            '0': '0', 'b_ph_0': '0',
+            'lc': 'Lc', 'l_classical': 'Lc', 'b_ph_lc': 'Lc',
+            'lq': 'Lq', 'l_quantum': 'Lq', 'b_ph_lq': 'Lq',
+            'oa': 'Oa', 'o_anion': 'Oa', 'o_anion_csv': 'Oa', 'b_ph_oa': 'Oa',
+        }
+        modifier = str(b_ph_modifier).strip().lower()
+        if modifier not in modifier_keys:
+            raise ValueError(f"Unknown b_ph_modifier {b_ph_modifier!r}; choose '1', '0', 'L_classical', 'L_quantum', or 'O_anion'.")
+        self.b_ph_modifier = modifier_keys[modifier]
+
+        lref_keys = {
+            'base': 'base', '1': 'base', '1a': 'base',
+            'wsq': 'WSq', 'r_wsq': 'WSq', 'screening': 'WSq',
+            'alpha': 'alpha', 'l_alpha': 'alpha', 'polar': 'alpha', 'polarizability': 'alpha',
+            'cage': 'cage', 'l_cage': 'cage', 'pmf': 'cage',
+            'mfpt_cage': 'mfpt_cage', 'cage_mfpt': 'mfpt_cage',
+            'mfpt': 'mfpt_cage', 'escape': 'mfpt_cage',
+        }
+        lref_mod = str(l_ref_modifier).strip().lower()
+        if lref_mod not in lref_keys:
+            raise ValueError(
+                f"Unknown l_ref_modifier {l_ref_modifier!r}; choose 'base', 'WSq', "
+                "'alpha', 'cage', or 'mfpt_cage'."
+            )
+        self.l_ref_modifier = lref_keys[lref_mod]
+
+        # b_PH factor selection
+        # Valid factors: 'vdos', 'coordination', 'polarizability'
+        # Default: {'vdos'} — VDOS overlap only (matches previous behavior)
+        # Empty set / None: original concentration-only b_PH
+        if b_ph_factors is None:
+            self.b_ph_factors = {'vdos'}
+        else:
+            self.b_ph_factors = set(b_ph_factors)
 
     # ------------------------------------------------------------------
     # Weight calculation
@@ -440,6 +470,9 @@ class MoltenSaltPDF:
         for name, fit in cached.get('gaussian_fits', {}).items():
             if name in self.ion_pairs and isinstance(fit, dict):
                 self._gaussian_fit_cache[name] = fit
+        for name, mfpt_cage in cached.get('mfpt_cages', {}).items():
+            if name in self.ion_pairs and isinstance(mfpt_cage, dict):
+                self._mfpt_cage_cache[name] = mfpt_cage
         return restored
 
     def _save_persistent_pdf_properties(self):
@@ -466,6 +499,10 @@ class MoltenSaltPDF:
             name: fit for name, fit in self._gaussian_fit_cache.items()
             if fit is not None
         }
+        mfpt_cages = {
+            name: cage for name, cage in self._mfpt_cage_cache.items()
+            if cage is not None
+        }
         payload = {
             'metadata': {
                 'cache_version': PDF_CACHE_VERSION,
@@ -476,6 +513,7 @@ class MoltenSaltPDF:
             },
             'features': features,
             'gaussian_fits': gaussian_fits,
+            'mfpt_cages': mfpt_cages,
         }
 
         try:
@@ -690,6 +728,208 @@ class MoltenSaltPDF:
             bond_strength = k_B * self.temp / (fit['sigma_left'] ** 2)
         result = (pmf_values, bond_strength, fit['r_peak'])
         self._pmf_bond_cache[ion_pair_name] = result
+        return result
+
+    # ------------------------------------------------------------------
+    # First-shell MFPT cage length
+    # ------------------------------------------------------------------
+    def calculate_mfpt_cage_length(self, ion_pair_name):
+        """Return a PMF-informed first-shell escape length and diagnostics.
+
+        The radial probability is proportional to ``q(r) = r² g(r)``.  With
+        a constant relative diffusivity, the 1-D Smoluchowski first-passage
+        result gives a length independent of that unknown diffusivity::
+
+            L_MFPT² = ∫[r₀,r_out] dy / q(y) ∫[r_in,y] q(z) dz.
+
+        ``r₀`` is the first-shell peak, ``r_in`` is a reflecting boundary on
+        the repulsive side, and ``r_out`` is the outer half-barrier crossing.
+        Consequently the result includes shell width, peak-to-barrier spacing,
+        barrier depth, and the width of a flat barrier region.  It is a static
+        RDF-derived proxy, not a measured residence time.
+
+        The legacy ``cage`` reference remains unchanged.  If a meaningful
+        radial barrier cannot be resolved, this method reports that condition
+        and returns the legacy cage width as a conservative fallback.
+        """
+        if ion_pair_name in self._mfpt_cage_cache:
+            return self._mfpt_cage_cache[ion_pair_name]
+
+        pair = self.ion_pairs.get(ion_pair_name)
+        legacy_length = 1.0
+        if pair is not None and pair.peak[0] and pair.minima[0] and pair.minima[0] > pair.peak[0]:
+            legacy_length = float(pair.minima[0] - pair.peak[0])
+
+        def fallback(status):
+            result = {
+                'length': legacy_length,
+                'valid': False,
+                'status': status,
+                'r_peak': None,
+                'r_inner': None,
+                'r_barrier': None,
+                'r_barrier_inner': None,
+                'r_outer': None,
+                'escape_distance': None,
+                'barrier_width': None,
+                'delta_A_kBT': None,
+                'delta_W_kBT': None,
+                'b_kf': None,
+                'radial_barrier_ratio': None,
+                'shell_mean_r': None,
+                'shell_sigma': None,
+            }
+            self._mfpt_cage_cache[ion_pair_name] = result
+            return result
+
+        if pair is None or pair.peak[0] is None or len(self.x_grid) < 7:
+            return fallback('missing_pair_or_first_peak')
+
+        r = np.asarray(self.x_grid, dtype=float)
+        g_raw = np.asarray(pair.y, dtype=float)  # Never use composition weighting here.
+        if not np.all(np.isfinite(r)) or not np.any(np.isfinite(g_raw)):
+            return fallback('nonfinite_pdf_data')
+        if len(r) < 2:
+            return fallback('insufficient_pdf_grid')
+
+        dr = float(np.median(np.diff(r)))
+        if not np.isfinite(dr) or dr <= 0:
+            return fallback('invalid_pdf_grid')
+
+        g_nonnegative = np.where(np.isfinite(g_raw), np.maximum(g_raw, 0.0), 0.0)
+        g_max = float(np.max(g_nonnegative))
+        if g_max <= 0:
+            return fallback('nonpositive_pdf')
+        # The floor prevents a sampled zero from becoming an artificial
+        # infinite barrier.  It is only used for numerical stability.
+        g_floor = max(g_max * 1e-10, 1e-12)
+        g = np.maximum(g_nonnegative, g_floor)
+        q = np.maximum(r ** 2 * g, max((np.max(r) ** 2) * g_floor, 1e-16))
+
+        # Light smoothing is used only to identify extrema/crossings.  The
+        # MFPT quadratures below use the original non-negative PDF values.
+        window = int(np.ceil(0.12 / dr))
+        window = max(window | 1, 5)
+        max_window = len(q) if len(q) % 2 else len(q) - 1
+        window = min(window, max_window, 51)
+        if window >= 5:
+            q_for_features = savgol_filter(q, window_length=window, polyorder=min(3, window - 1))
+        else:
+            q_for_features = q.copy()
+        q_for_features = np.maximum(q_for_features, np.max(q) * 1e-14)
+
+        g_peak_idx = int(np.argmin(np.abs(r - pair.peak[0])))
+        min_spacing = max(int(0.25 / dr), 3)
+        q_peaks, _ = find_peaks(
+            q_for_features,
+            prominence=max(q_for_features[g_peak_idx] * 0.01, np.max(q_for_features) * 1e-5),
+            distance=min_spacing,
+        )
+        near_peak = q_peaks[np.abs(q_peaks - g_peak_idx) <= max(int(0.6 / dr), min_spacing)]
+        peak_idx = int(near_peak[np.argmin(np.abs(near_peak - g_peak_idx))]) if len(near_peak) else g_peak_idx
+
+        q_minima, _ = find_peaks(
+            -q_for_features[peak_idx:],
+            prominence=max(q_for_features[peak_idx] * 0.005, np.max(q_for_features) * 1e-6),
+            distance=min_spacing,
+        )
+        q_minima = q_minima[q_minima > min_spacing]
+        if len(q_minima) == 0:
+            return fallback('no_radial_barrier_after_first_peak')
+        barrier_idx = peak_idx + int(q_minima[0])
+        if barrier_idx >= len(r) - 2:
+            return fallback('barrier_at_pdf_boundary')
+
+        q_peak = q_for_features[peak_idx]
+        q_barrier = q_for_features[barrier_idx]
+        delta_A_kBT = float(np.log(q_peak / q_barrier)) if q_peak > 0 and q_barrier > 0 else np.nan
+        # A sub-thermal radial barrier does not define a stable first shell.
+        if not np.isfinite(delta_A_kBT) or delta_A_kBT <= 0.10:
+            return fallback('unresolved_or_subthermal_radial_barrier')
+
+        phi = np.log(q_peak / q_for_features)
+        half_barrier = 0.5 * delta_A_kBT
+
+        # The barrier is an interval.  These are the inner and outer
+        # half-height crossings, robust to a broad/flat RDF minimum.
+        barrier_inner_idx = barrier_idx
+        while barrier_inner_idx > peak_idx and phi[barrier_inner_idx] >= half_barrier:
+            barrier_inner_idx -= 1
+        barrier_inner_idx = min(barrier_inner_idx + 1, barrier_idx)
+
+        outer_idx = barrier_idx
+        while outer_idx < len(r) - 1 and phi[outer_idx] >= half_barrier:
+            outer_idx += 1
+        if outer_idx == len(r) - 1 and phi[outer_idx] >= half_barrier:
+            return fallback('no_outer_barrier_crossing')
+
+        # On the repulsive side, a one-kBT rise defines a reflecting boundary
+        # for the first-shell basin.  It avoids treating r=0 as a real datum.
+        inner_idx = peak_idx
+        while inner_idx > 0 and phi[inner_idx] < 1.0:
+            inner_idx -= 1
+        if inner_idx == 0 and phi[inner_idx] < 1.0:
+            return fallback('no_inner_well_boundary')
+        if not (inner_idx < peak_idx < barrier_inner_idx <= barrier_idx < outer_idx):
+            return fallback('invalid_mfpt_boundaries')
+
+        # Integrate the unweighted, unsmoothed radial probability.  A small
+        # fraction of floored data is tolerable; a predominantly clipped path
+        # is reported as unresolved instead of producing an inflated length.
+        q_path = q[inner_idx:outer_idx + 1]
+        if np.mean(g_nonnegative[inner_idx:outer_idx + 1] <= g_floor) > 0.05:
+            return fallback('insufficient_positive_probability_in_escape_path')
+        r_path = r[inner_idx:outer_idx + 1]
+        cumulative_population = np.concatenate((
+            [0.0],
+            np.cumsum(0.5 * (q_path[:-1] + q_path[1:]) * np.diff(r_path)),
+        ))
+        peak_local = peak_idx - inner_idx
+        l_squared = float(np.trapezoid(
+            cumulative_population[peak_local:] / q_path[peak_local:],
+            r_path[peak_local:],
+        ))
+        if not np.isfinite(l_squared) or l_squared <= 0:
+            return fallback('invalid_mfpt_integral')
+
+        # First-shell spread is separately reported for interpretation.  It is
+        # bounded by the inner half-barrier crossing, excluding the transition
+        # region itself.
+        shell_end_idx = barrier_inner_idx
+        r_shell = r[inner_idx:shell_end_idx + 1]
+        q_shell = q[inner_idx:shell_end_idx + 1]
+        shell_population = float(np.trapezoid(q_shell, r_shell))
+        if shell_population > 0:
+            shell_mean_r = float(np.trapezoid(r_shell * q_shell, r_shell) / shell_population)
+            shell_variance = float(np.trapezoid((r_shell - shell_mean_r) ** 2 * q_shell, r_shell) / shell_population)
+            shell_sigma = float(np.sqrt(max(shell_variance, 0.0)))
+        else:
+            shell_mean_r = None
+            shell_sigma = None
+
+        g_peak = max(g[g_peak_idx], g_floor)
+        g_barrier = max(g[barrier_idx], g_floor)
+        b_kf = float(np.clip(g_barrier / g_peak, 0.0, 1.0))
+        delta_W_kBT = float(-np.log(max(b_kf, g_floor / g_peak)))
+        result = {
+            'length': float(np.sqrt(l_squared)),
+            'valid': True,
+            'status': 'ok',
+            'r_peak': float(r[peak_idx]),
+            'r_inner': float(r[inner_idx]),
+            'r_barrier': float(r[barrier_idx]),
+            'r_barrier_inner': float(r[barrier_inner_idx]),
+            'r_outer': float(r[outer_idx]),
+            'escape_distance': float(r[outer_idx] - r[peak_idx]),
+            'barrier_width': float(r[outer_idx] - r[barrier_inner_idx]),
+            'delta_A_kBT': delta_A_kBT,
+            'delta_W_kBT': delta_W_kBT,
+            'b_kf': b_kf,
+            'radial_barrier_ratio': float(q_barrier / q_peak),
+            'shell_mean_r': shell_mean_r,
+            'shell_sigma': shell_sigma,
+        }
+        self._mfpt_cage_cache[ion_pair_name] = result
         return result
 
     # ------------------------------------------------------------------
@@ -1446,8 +1686,12 @@ class MoltenSaltPDF:
     # ------------------------------------------------------------------
     # Main analysis
     # ------------------------------------------------------------------
-    def analyze_pdf(self):
+    def analyze_pdf(self, save_results=True):
         print(f"\n### Analysis for {self.comp} ###")
+        # A MoltenSaltPDF can be re-used for several setting groups.  Clear
+        # run-specific results while retaining the immutable PDF caches.
+        self.plot_data = []
+        self.ion_pair_results = {}
         self._load_vdos_metrics() # Fetch the metrics from the CSV
 
         # Pre-compute overlaps / coordination as needed
@@ -1461,7 +1705,10 @@ class MoltenSaltPDF:
 
         var_keys = ['1', '0', 'Lc', 'Lq', 'Oa']
         total_weighted_scl = {k: 0.0 for k in var_keys}
-        total_weighted_scl_variants = {'base': 0.0, 'WSq': 0.0, 'alpha': 0.0, 'cage': 0.0}
+        total_weighted_scl_variants = {
+            'base': 0.0, 'WSq': 0.0, 'alpha': 0.0,
+            'cage': 0.0, 'mfpt_cage': 0.0,
+        }
         total_weight_norm = 0
 
         ca_pairs = [p for _, p in self.ion_pairs.items() if p.type == 'ca']
@@ -1562,7 +1809,12 @@ class MoltenSaltPDF:
             # 2. PMF Coordination-Cage Width: r_min - r_peak
             L_ref_cage = (pair.minima[0] - pair.peak[0]) if (pair.minima[0] and pair.minima[0] > pair.peak[0]) else 1.0
 
-            # 3. Charge-Weighted Pair Polarizability Deformation Radius (Å)
+            # 3. PMF-informed cage escape length.  The legacy cage width
+            # above remains unchanged so both models can be compared.
+            mfpt_cage = self.calculate_mfpt_cage_length(name)
+            L_ref_mfpt_cage = mfpt_cage['length']
+
+            # 4. Charge-Weighted Pair Polarizability Deformation Radius (Å)
             valences = self._get_formal_valences()
             anion = pair.name.split('-')[1]
             z_c = abs(valences.get(cation, 1))
@@ -1571,7 +1823,7 @@ class MoltenSaltPDF:
             alpha_a = ANION_POLAR.get(anion, 2.0)
             L_ref_alpha = ((alpha_c + alpha_a) / max(z_c * z_a, 1)) ** (1.0 / 3.0)
 
-            # 4. Charge-Weighted Wigner-Seitz Screening Radius (Å)
+            # 5. Charge-Weighted Wigner-Seitz Screening Radius (Å)
             n_dens = self._estimate_number_density()
             el_conc = {}
             for salt, frac in self.fractions.items():
@@ -1586,6 +1838,7 @@ class MoltenSaltPDF:
                 'WSq': L_ref_WSq,
                 'alpha': L_ref_alpha,
                 'cage': L_ref_cage,
+                'mfpt_cage': L_ref_mfpt_cage,
             }
             scl_variants = {scale: 0.0 for scale in pair_L_refs}
 
@@ -1628,8 +1881,16 @@ class MoltenSaltPDF:
                 total_weighted_scl[k] += scl_pairs[k] * RTE
             total_weight_norm += RTE
 
-            print(f"  L_ref -> WSq: {L_ref_WSq:.3f} A | alpha: {L_ref_alpha:.3f} A | cage: {L_ref_cage:.3f} A")
-            print(f"  SCL_1: {scl_pairs['1']:.3f} A | WSq: {scl_variants['WSq']:.3f} A | alpha: {scl_variants['alpha']:.3f} A | cage: {scl_variants['cage']:.3f} A (Weight: {RTE:.3f})")
+            print(
+                f"  L_ref -> WSq: {L_ref_WSq:.3f} A | alpha: {L_ref_alpha:.3f} A | "
+                f"cage: {L_ref_cage:.3f} A | mfpt_cage: {L_ref_mfpt_cage:.3f} A "
+                f"({mfpt_cage['status']})"
+            )
+            print(
+                f"  SCL_1: {scl_pairs['1']:.3f} A | WSq: {scl_variants['WSq']:.3f} A | "
+                f"alpha: {scl_variants['alpha']:.3f} A | cage: {scl_variants['cage']:.3f} A | "
+                f"mfpt_cage: {scl_variants['mfpt_cage']:.3f} A (Weight: {RTE:.3f})"
+            )
 
             # PMF and ω₀
             pmf_values, bond_strength, peak_x = self.calculate_pmf_and_bond_strength(name)
@@ -1646,9 +1907,12 @@ class MoltenSaltPDF:
                 'scl_WSq': scl_variants['WSq'],
                 'scl_alpha': scl_variants['alpha'],
                 'scl_cage': scl_variants['cage'],
+                'scl_mfpt_cage': scl_variants['mfpt_cage'],
                 'L_ref_WSq': L_ref_WSq,
                 'L_ref_alpha': L_ref_alpha,
                 'L_ref_cage': L_ref_cage,
+                'L_ref_mfpt_cage': L_ref_mfpt_cage,
+                'mfpt_cage': mfpt_cage,
                 'peak_x': pair.peak[0],
                 'peak_y': pair.peak[1],
                 'minima_x': pair.minima[0],
@@ -1683,18 +1947,21 @@ class MoltenSaltPDF:
         self.avg_SCL_WSq = total_weighted_scl_variants['WSq'] / total_weight_norm if total_weight_norm > 0 else 0
         self.avg_SCL_alpha = total_weighted_scl_variants['alpha'] / total_weight_norm if total_weight_norm > 0 else 0
         self.avg_SCL_cage = total_weighted_scl_variants['cage'] / total_weight_norm if total_weight_norm > 0 else 0
+        self.avg_SCL_mfpt_cage = total_weighted_scl_variants['mfpt_cage'] / total_weight_norm if total_weight_norm > 0 else 0
 
         if self.l_ref_modifier == 'base':
             self.avg_SCL = {'1': self.avg_SCL_1, '0': self.avg_SCL_0, 'Lc': self.avg_SCL_Lc,
                             'Lq': self.avg_SCL_Lq, 'Oa': self.avg_SCL_Oa}[self.b_ph_modifier]
         else:
             self.avg_SCL = {'WSq': self.avg_SCL_WSq, 'alpha': self.avg_SCL_alpha,
-                            'cage': self.avg_SCL_cage}[self.l_ref_modifier]
+                            'cage': self.avg_SCL_cage,
+                            'mfpt_cage': self.avg_SCL_mfpt_cage}[self.l_ref_modifier]
 
         self.plot_data.append({'avg_SCL': self.avg_SCL})
         print(f"Average SCL (b_PH={self.b_ph_modifier}, L_ref={self.l_ref_modifier}): {self.avg_SCL:.4f} A")
         self._save_persistent_pdf_properties()
-        self._save_csv_results()
+        if save_results:
+            self._save_csv_results()
 
     # ------------------------------------------------------------------
     # CSV output
@@ -1801,6 +2068,14 @@ class MoltenSaltPDF:
     # ------------------------------------------------------------------
     # PDF plot
     # ------------------------------------------------------------------
+    def _save_figure(self, figure, output_dir, base_filename):
+        """Save a figure in exactly the requested output format(s)."""
+        for image_format in self.image_formats:
+            kwargs = {'bbox_inches': 'tight'}
+            if image_format == 'png':
+                kwargs['dpi'] = 300
+            figure.savefig(os.path.join(output_dir, f'{base_filename}.{image_format}'), **kwargs)
+
     def plot_pdf(self, show_plot=True, save_plot=True, output_dir=None):
         if output_dir is None:
             output_dir = os.path.join(get_scl_dir(), 'SCL_plots')
@@ -1908,8 +2183,7 @@ class MoltenSaltPDF:
         ax.yaxis.set_major_formatter(plt.FormatStrFormatter('%.1f'))
         plt.tight_layout()
         if save_plot:
-            plt.savefig(os.path.join(output_dir, f'{base_filename}.png'), dpi=300, bbox_inches='tight')
-            plt.savefig(os.path.join(output_dir, f'{base_filename}.pdf'), bbox_inches='tight')
+            self._save_figure(plt.gcf(), output_dir, base_filename)
         if show_plot:
             plt.show()
         plt.close()
@@ -1958,8 +2232,7 @@ class MoltenSaltPDF:
         ax.legend(fontsize=9, loc='upper right', framealpha=0.7, edgecolor='none')
         fig.tight_layout()
         if save_plot:
-            fig.savefig(os.path.join(output_dir, f'{base}.png'), dpi=300, bbox_inches='tight')
-            fig.savefig(os.path.join(output_dir, f'{base}.pdf'), bbox_inches='tight')
+            self._save_figure(fig, output_dir, base)
         if show_plot:
             plt.show()
         plt.close(fig)
@@ -2089,8 +2362,7 @@ class MoltenSaltPDF:
         fig.suptitle(f'{format_composition_with_subscripts(self.comp)} ({self.temp}K) — Analytical Inflection & PMF', fontsize=12)
         fig.tight_layout()
         if save_plot:
-            fig.savefig(os.path.join(output_dir, f'{base}.png'), dpi=300, bbox_inches='tight')
-            fig.savefig(os.path.join(output_dir, f'{base}.pdf'), bbox_inches='tight')
+            self._save_figure(fig, output_dir, base)
         if show_plot:
             plt.show()
         plt.close(fig)
@@ -2179,8 +2451,7 @@ class MoltenSaltPDF:
                      fontsize=13, fontweight='bold')
         fig.tight_layout()
         if save_plot:
-            fig.savefig(os.path.join(output_dir, f'{base}.png'), dpi=300, bbox_inches='tight')
-            fig.savefig(os.path.join(output_dir, f'{base}.pdf'), bbox_inches='tight')
+            self._save_figure(fig, output_dir, base)
         if show_plot:
             plt.show()
         plt.close(fig)
@@ -2194,7 +2465,8 @@ class PDFAnalyzer:
     def __init__(self, save_plot_data=False, show_plot=False,
                  plot_vdos=False, plot_gaussian=False, plot_dispersion=False,
                  plot_summary=True, vdos_method='gaussian', b_ph_factors=None,
-                 b_ph_modifier='1', l_ref_modifier='base'):
+                 b_ph_modifier='1', l_ref_modifier='base', image_formats='both',
+                 summary_settings=None):
         self.salts = []
         self.save_plot_data = save_plot_data
         self.show_plot = show_plot
@@ -2206,6 +2478,9 @@ class PDFAnalyzer:
         self.b_ph_factors = b_ph_factors
         self.b_ph_modifier = b_ph_modifier
         self.l_ref_modifier = l_ref_modifier
+        self.image_formats = _normalize_image_formats(image_formats)
+        self.summary_settings = summary_settings
+        self.summary_runs = []
 
     def add_molten_salt(self, prepared_csv, comp_str, source, temp, scl_bc, density=None):
         self.salts.append(MoltenSaltPDF(
@@ -2215,13 +2490,59 @@ class PDFAnalyzer:
             b_ph_modifier=self.b_ph_modifier,
             l_ref_modifier=self.l_ref_modifier,
             density=density,
+            image_formats=self.image_formats,
         ))
 
+    def _resolved_summary_settings(self):
+        """Merge optional setting groups with the analyzer's base settings."""
+        default = {
+            'b_ph_factors': self.b_ph_factors,
+            'b_ph_modifier': self.b_ph_modifier,
+            'l_ref_modifier': self.l_ref_modifier,
+        }
+        configured = self.summary_settings if self.summary_settings is not None else [{}]
+        if not isinstance(configured, (list, tuple)) or not configured:
+            raise ValueError('summary_settings must be a non-empty list of setting dictionaries.')
+
+        settings = []
+        for index, group in enumerate(configured, 1):
+            if not isinstance(group, dict):
+                raise ValueError('Each summary_settings entry must be a dictionary.')
+            unknown = set(group) - {*default, 'label'}
+            if unknown:
+                raise ValueError(f"Unknown summary setting key(s): {', '.join(sorted(unknown))}")
+            merged = {**default, **{key: value for key, value in group.items() if key != 'label'}}
+            factors = merged['b_ph_factors']
+            factor_label = 'vdos' if factors is None else ('concentration only' if not factors else '+'.join(sorted(factors)))
+            merged['label'] = group.get(
+                'label',
+                f"{factor_label}; bPH={merged['b_ph_modifier']}; Lref={merged['l_ref_modifier']}",
+            )
+            settings.append(merged)
+        return settings
+
     def analyze_all(self):
-        for salt in self.salts:
-            salt.analyze_pdf()
-            if self.save_plot_data:
-                salt.save_plot_data()
+        settings = self._resolved_summary_settings()
+        self.summary_runs = []
+        multiple_groups = len(settings) > 1
+
+        for group in settings:
+            deviations = {}
+            for index, salt in enumerate(self.salts):
+                salt.configure_analysis_options(
+                    group['b_ph_factors'],
+                    group['b_ph_modifier'],
+                    group['l_ref_modifier'],
+                )
+                # A multi-setting sweep has no unambiguous single CSV row;
+                # retain its values in summary_runs rather than duplicating
+                # output rows that lack a setting label.
+                salt.analyze_pdf(save_results=not multiple_groups)
+                if salt.scl_bc > 0:
+                    deviations[index] = ((salt.avg_SCL - salt.scl_bc) / salt.scl_bc) * 100
+                if self.save_plot_data and (not multiple_groups or group is settings[-1]):
+                    salt.save_plot_data()
+            self.summary_runs.append({'label': group['label'], 'deviations': deviations})
 
     def plot_all(self):
         for salt in self.salts:
@@ -2236,42 +2557,69 @@ class PDFAnalyzer:
         if self.plot_summary:
             self.plot_summary_deviation(show_plot=self.show_plot)
 
+    @staticmethod
+    def _periodic_sort_key(symbol):
+        """Order elements by periodic-table group, then period, then Z."""
+        try:
+            item = element(symbol)
+            return (
+                item.group_id if item.group_id is not None else 99,
+                item.period if item.period is not None else 99,
+                item.atomic_number,
+            )
+        except Exception:
+            return (99, 99, 999)
+
+    def _salt_sort_key(self, salt):
+        """Group unary/binary/ternary salts, then anions and cations by periodic order."""
+        elements = {element_name for counts in salt.ion_counts.values() for element_name in counts}
+        anions = sorted((item for item in elements if item in ANION_POLAR), key=self._periodic_sort_key)
+        cations = sorted((item for item in elements if item not in ANION_POLAR), key=self._periodic_sort_key)
+        return (
+            len(salt.fractions),
+            tuple(self._periodic_sort_key(item) for item in anions),
+            tuple(self._periodic_sort_key(item) for item in cations),
+            salt.comp,
+            salt.temp,
+            salt.source,
+        )
+
+    def _save_summary_figure(self, figure, output_dir, base_filename):
+        for image_format in self.image_formats:
+            kwargs = {'bbox_inches': 'tight'}
+            if image_format == 'png':
+                kwargs['dpi'] = 300
+            figure.savefig(os.path.join(output_dir, f'{base_filename}.{image_format}'), **kwargs)
+
     def plot_summary_deviation(self, show_plot=False, output_dir=None):
-        """Plot deviation of avg_SCL from scl_bc for all salts.
-        
-        Shows each salt's deviation (%) from experimental value with a shaded ±15% region.
-        Bars are color-coded: blue for fluoride salts, green for chloride salts.
-        """
+        """Plot sorted residuals for one or more selected setting groups."""
         if output_dir is None:
             output_dir = os.path.join(get_scl_dir(), 'SCL_plots')
         os.makedirs(output_dir, exist_ok=True)
-        
-        # Collect data from all salts
-        salt_labels = []
-        deviations = []
-        colors_list = []
-        
-        for idx, salt in enumerate(self.salts):
-            if salt.scl_bc <= 0:  # Skip salts without experimental data
-                continue
-            
-            # Calculate percentage deviation: (avg_SCL - scl_bc) / scl_bc * 100
-            dev = ((salt.avg_SCL - salt.scl_bc) / salt.scl_bc) * 100
-            deviations.append(dev)
-            salt_labels.append(format_composition_with_subscripts(salt.comp))
-            
-            # Determine anion type and assign color
-            if 'F' in salt.comp:
-                color = '#1f77b4'  # Blue for fluoride
-            elif 'Cl' in salt.comp:
-                color = '#2ca02c'  # Green for chloride
-            else:
-                color = '#808080'  # Gray for other
-            colors_list.append(color)
-        
-        if not deviations:
+
+        if not self.summary_runs:
+            self.summary_runs = [{
+                'label': 'current settings',
+                'deviations': {
+                    index: ((salt.avg_SCL - salt.scl_bc) / salt.scl_bc) * 100
+                    for index, salt in enumerate(self.salts) if salt.scl_bc > 0
+                },
+            }]
+
+        salt_indices = sorted(
+            {index for run in self.summary_runs for index in run['deviations']},
+            key=lambda index: self._salt_sort_key(self.salts[index]),
+        )
+        if not salt_indices:
             print("No salts with experimental SCL values to plot.")
             return
+
+        labels = [format_composition_with_subscripts(self.salts[index].comp) for index in salt_indices]
+        duplicate_labels = {label for label in labels if labels.count(label) > 1}
+        for position, index in enumerate(salt_indices):
+            if labels[position] in duplicate_labels:
+                salt = self.salts[index]
+                labels[position] = f"{labels[position]}\n{salt.temp:g} K"
         
         # Set up plot style to match existing plots
         plt.rcParams.update({
@@ -2285,54 +2633,60 @@ class PDFAnalyzer:
             'mathtext.it': 'Times New Roman:italic', 'mathtext.bf': 'Times New Roman:bold',
         })
         
-        fig, ax = plt.subplots(figsize=(8, 6))
-        
-        x_pos = np.arange(len(deviations))
-        
-        # Plot bars
-        bars = ax.bar(x_pos, deviations, color=colors_list, alpha=0.75, edgecolor='black', linewidth=1.0)
-        
-        # Add centerline at 0%
+        fig_width = max(10, 0.52 * len(salt_indices) + 2)
+        fig, ax = plt.subplots(figsize=(fig_width, 6))
+        x_pos = np.arange(len(salt_indices), dtype=float)
+
+        # Residual reference and acceptance band.
         ax.axhline(y=0, color='black', linestyle='-', linewidth=1.5, zorder=0)
-        
-        # Add shaded ±15% region
         ax.axhspan(-15, 15, alpha=0.15, color='green', zorder=0, label='±15% region')
         ax.axhline(y=15, color='green', linestyle='--', linewidth=1.0, alpha=0.6, zorder=0)
         ax.axhline(y=-15, color='green', linestyle='--', linewidth=1.0, alpha=0.6, zorder=0)
-        
-        # Labels and formatting
+
+        colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+        markers = ('o', 's', '^', 'D', 'P', 'X', 'v', '<', '>')
+        offsets = np.linspace(-0.22, 0.22, len(self.summary_runs)) if len(self.summary_runs) > 1 else np.array([0.0])
+        plotted_deviations = []
+        for run_index, run in enumerate(self.summary_runs):
+            values = [run['deviations'].get(index, np.nan) for index in salt_indices]
+            plotted_deviations.extend(value for value in values if np.isfinite(value))
+            ax.scatter(
+                x_pos + offsets[run_index], values,
+                color=colors[run_index % len(colors)], marker=markers[run_index % len(markers)],
+                s=52, edgecolor='black', linewidth=0.55, zorder=3, label=run['label'],
+            )
+
+        # Delineate unary, binary, ternary, ... groups after the ordered sort.
+        component_counts = [len(self.salts[index].fractions) for index in salt_indices]
+        group_start = 0
+        for position in range(1, len(component_counts) + 1):
+            if position == len(component_counts) or component_counts[position] != component_counts[group_start]:
+                count = component_counts[group_start]
+                ax.text(
+                    (group_start + position - 1) / 2, 1.015,
+                    {1: 'Unary', 2: 'Binary', 3: 'Ternary'}.get(count, f'{count}-component'),
+                    transform=ax.get_xaxis_transform(), ha='center', va='bottom', fontweight='bold',
+                )
+                if position < len(component_counts):
+                    ax.axvline(position - 0.5, color='0.7', lw=1.0, zorder=1)
+                group_start = position
+
         ax.set_xlabel('Salt Composition', fontweight='bold', fontsize=13)
         ax.set_ylabel('Deviation from Experiment (%)', fontweight='bold', fontsize=13)
         ax.set_xticks(x_pos)
-        ax.set_xticklabels(salt_labels, rotation=45, ha='right')
-        
-        # Add value labels on top of bars
-        for i, (bar, dev) in enumerate(zip(bars, deviations)):
-            height = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width()/2., height,
-                   f'{dev:.1f}%', ha='center', va='bottom' if height >= 0 else 'top',
-                   fontsize=9, fontweight='bold')
-        
-        # Grid
-        # ax.grid(True, axis='y', alpha=0.3, linestyle=':', linewidth=0.8)
+        ax.set_xticklabels(labels, rotation=55, ha='right')
         ax.set_axisbelow(True)
-        
-        # Legend
-        ax.legend(loc='upper left', fontsize=11, framealpha=0.9)
-        
-        # Set y-axis limits with some padding
-        y_max = max(abs(min(deviations)), abs(max(deviations))) * 1.2
-        y_max = max(y_max, 20)  # Ensure at least ±20 on y-axis
-        ax.set_ylim(-100,100)#(-y_max, y_max)
-        
+        ax.grid(True, axis='y', alpha=0.3, linestyle=':', linewidth=0.8)
+        ax.legend(loc='upper left', fontsize=9, framealpha=0.9)
+
+        limit = max(20, max((abs(value) for value in plotted_deviations), default=0) * 1.15)
+        ax.set_ylim(-limit, limit)  # Keeps the zero-residual reference centered.
+        ax.set_xlim(-0.7, len(salt_indices) - 0.3)
         fig.tight_layout()
-        
-        # Save plot
+
         base_filename = 'SCL_Summary_Deviation'
-        fig.savefig(os.path.join(output_dir, f'{base_filename}.png'), dpi=300, bbox_inches='tight')
-        fig.savefig(os.path.join(output_dir, f'{base_filename}.pdf'), bbox_inches='tight')
-        print(f"Summary deviation plot saved to {output_dir}/{base_filename}.*")
-        
+        self._save_summary_figure(fig, output_dir, base_filename)
+        print(f"Summary deviation plot saved to {output_dir}/{base_filename} ({', '.join(self.image_formats)})")
         if show_plot:
             plt.show()
         plt.close(fig)
@@ -2354,13 +2708,31 @@ def _prep_path(comp_str, source, temp):
 # ==========================================
 
 def main():
+    # To compare several analysis choices in one residual-scatter summary,
+    # replace None below with, for example:
+    # [
+    #     {'label': 'Concentration / base', 'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'base'},
+    #     {'label': 'VDOS / cage', 'b_ph_factors': {'vdos'}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
+    #     {'label': 'Penalty / cage', 'b_ph_factors': {'penalty'}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
+    # ]
     analyzer = PDFAnalyzer(
-        save_plot_data=True,
+        save_plot_data=False,
         show_plot=False,
-        plot_vdos=True,
-        plot_gaussian=True,
-        plot_dispersion=True,
+        plot_vdos=False,       # Set False to skip VDOS plots.
+        plot_gaussian=False,   # Set False to skip Gaussian-fit plots.
+        plot_dispersion=False,
         plot_summary=True,
+        image_formats='png',  # 'png', 'pdf', or 'both'
+        summary_settings = [
+            {'label': 'Base',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'base'},
+            {'label': 'WSq',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'WSq'},
+            {'label': 'alpha',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'alpha'},
+            {'label': 'Cage',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
+            {'label': 'MFPT Cage',    'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'mfpt_cage'},
+            # {'label': 'Cage-Relaxation',    'b_ph_factors': {'relaxation'}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
+            # {'label': 'Cage-VDOS',    'b_ph_factors': {}, 'b_ph_modifier': 'L_classical', 'l_ref_modifier': 'cage'},
+            # {'label': 'Cage-Relax-VDOS',    'b_ph_factors': {'relaxation'}, 'b_ph_modifier': 'L_classical', 'l_ref_modifier': 'cage'},
+        ],
         vdos_method='gaussian',
         # Select b_PH factors:
         #   'vdos'           — VDOS overlap (Gaussian approx)
@@ -2376,7 +2748,10 @@ def main():
         # '1' (unmodified), '0', 'L_classical', 'L_quantum', or 'O_anion'
         b_ph_modifier='1',
         # Active L_ref spatial reference length for the calculation and plots:
-        # 'base' (1 Å), 'WSq' (charge screening), 'alpha' (polarizability), or 'cage' (PMF well width)
+        # 'base' (1 Å), 'WSq' (charge screening), 'alpha' (polarizability),
+        # 'cage' (legacy r_min - r_peak), or 'mfpt_cage' (RDF/PMF escape length).
+        # The MFPT option is intentionally retained alongside the legacy cage
+        # model for validation; b_KF still remains in the decay hazard.
         l_ref_modifier='base',
     )
 
