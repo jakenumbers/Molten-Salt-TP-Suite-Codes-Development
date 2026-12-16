@@ -234,12 +234,14 @@ class MoltenSaltPDF:
             'cage': 'cage', 'l_cage': 'cage', 'pmf': 'cage',
             'mfpt_cage': 'mfpt_cage', 'cage_mfpt': 'mfpt_cage',
             'mfpt': 'mfpt_cage', 'escape': 'mfpt_cage',
+            'peak_ion_ratio': 'peak_ion_ratio', 'peak_ionic_ratio': 'peak_ion_ratio',
+            'rpeak_rsumion': 'peak_ion_ratio', 'r_peak_r_sumion': 'peak_ion_ratio',
         }
         lref_mod = str(l_ref_modifier).strip().lower()
         if lref_mod not in lref_keys:
             raise ValueError(
                 f"Unknown l_ref_modifier {l_ref_modifier!r}; choose 'base', 'WSq', "
-                "'alpha', 'cage', or 'mfpt_cage'."
+                "'alpha', 'cage', 'mfpt_cage', or 'peak_ion_ratio'."
             )
         self.l_ref_modifier = lref_keys[lref_mod]
 
@@ -293,6 +295,26 @@ class MoltenSaltPDF:
         self._formal_valences_cache = valences
         return valences
 
+    @staticmethod
+    def _ionic_radius(symbol, formal_valence):
+        """Return the smallest tabulated ionic radius for an ion, in Å.
+
+        The covalent-radius fallback keeps an uncommon ion from preventing an
+        SCL calculation when its oxidation-state-specific ionic radius is not
+        included in the element database.
+        """
+        obj = element(symbol)
+        charge = int(round(formal_valence))
+        if obj.ionic_radii:
+            matching = [
+                ionic_radius.ionic_radius / 100.0
+                for ionic_radius in obj.ionic_radii
+                if ionic_radius.charge == charge and ionic_radius.ionic_radius
+            ]
+            if matching:
+                return min(matching)
+        return (obj.covalent_radius or 120.0) / 100.0
+
     def _estimate_number_density(self):
         """Compute atomic number density n (atoms/Å³) from density if given,
         otherwise from stoichiometric ionic volumes."""
@@ -315,15 +337,7 @@ class MoltenSaltPDF:
         valences = self._get_formal_valences()
         mean_ion_vol = 0.0
         for el, x_i in rel_conc.items():
-            z_i = int(round(valences.get(el, 1)))
-            obj = element(el)
-            r_ion = None
-            if obj.ionic_radii:
-                matching = [ir.ionic_radius / 100.0 for ir in obj.ionic_radii if ir.charge == z_i and ir.ionic_radius]
-                if matching:
-                    r_ion = min(matching)  # lowest coordination (4-6 fold) radius in Å
-            if r_ion is None:
-                r_ion = (obj.covalent_radius or 120.0) / 100.0
+            r_ion = self._ionic_radius(el, valences.get(el, 1))
             mean_ion_vol += x_i * (4.0 / 3.0) * np.pi * (r_ion ** 3)
 
         self._number_density_cache = 0.50 / mean_ion_vol if mean_ion_vol > 0 else 0.04
@@ -1707,7 +1721,7 @@ class MoltenSaltPDF:
         total_weighted_scl = {k: 0.0 for k in var_keys}
         total_weighted_scl_variants = {
             'base': 0.0, 'WSq': 0.0, 'alpha': 0.0,
-            'cage': 0.0, 'mfpt_cage': 0.0,
+            'cage': 0.0, 'mfpt_cage': 0.0, 'peak_ion_ratio': 0.0,
         }
         total_weight_norm = 0
 
@@ -1833,12 +1847,24 @@ class MoltenSaltPDF:
             I_q = sum((el_conc[el] / tot_c) * n_dens * (valences.get(el, 1) ** 2) for el in el_conc)
             L_ref_WSq = (3.0 / (4.0 * np.pi * I_q)) ** (1.0 / 3.0) if I_q > 0 else 1.0
 
+            # 6. First-peak distance normalized by the summed ionic radii.
+            # r_peak / (r_cation + r_anion) is dimensionless, so it scales
+            # the legacy 1 Å reference and leaves L_ref in Å.
+            r_sumion = (
+                self._ionic_radius(cation, valences.get(cation, 1))
+                + self._ionic_radius(anion, valences.get(anion, -1))
+            )
+            L_ref_peak_ion_ratio = (
+                L_ref_base * r_peak / r_sumion if r_sumion > 0 else L_ref_base
+            )
+
             pair_L_refs = {
                 'base': L_ref_base,
                 'WSq': L_ref_WSq,
                 'alpha': L_ref_alpha,
                 'cage': L_ref_cage,
                 'mfpt_cage': L_ref_mfpt_cage,
+                'peak_ion_ratio': L_ref_peak_ion_ratio,
             }
             scl_variants = {scale: 0.0 for scale in pair_L_refs}
 
@@ -1884,7 +1910,7 @@ class MoltenSaltPDF:
             print(
                 f"  L_ref -> WSq: {L_ref_WSq:.3f} A | alpha: {L_ref_alpha:.3f} A | "
                 f"cage: {L_ref_cage:.3f} A | mfpt_cage: {L_ref_mfpt_cage:.3f} A "
-                f"({mfpt_cage['status']})"
+                f"({mfpt_cage['status']}) | peak/ion sum: {L_ref_peak_ion_ratio:.3f} A"
             )
             print(
                 f"  SCL_1: {scl_pairs['1']:.3f} A | WSq: {scl_variants['WSq']:.3f} A | "
@@ -1908,10 +1934,13 @@ class MoltenSaltPDF:
                 'scl_alpha': scl_variants['alpha'],
                 'scl_cage': scl_variants['cage'],
                 'scl_mfpt_cage': scl_variants['mfpt_cage'],
+                'scl_peak_ion_ratio': scl_variants['peak_ion_ratio'],
                 'L_ref_WSq': L_ref_WSq,
                 'L_ref_alpha': L_ref_alpha,
                 'L_ref_cage': L_ref_cage,
                 'L_ref_mfpt_cage': L_ref_mfpt_cage,
+                'L_ref_peak_ion_ratio': L_ref_peak_ion_ratio,
+                'r_sumion': r_sumion,
                 'mfpt_cage': mfpt_cage,
                 'peak_x': pair.peak[0],
                 'peak_y': pair.peak[1],
@@ -1948,6 +1977,7 @@ class MoltenSaltPDF:
         self.avg_SCL_alpha = total_weighted_scl_variants['alpha'] / total_weight_norm if total_weight_norm > 0 else 0
         self.avg_SCL_cage = total_weighted_scl_variants['cage'] / total_weight_norm if total_weight_norm > 0 else 0
         self.avg_SCL_mfpt_cage = total_weighted_scl_variants['mfpt_cage'] / total_weight_norm if total_weight_norm > 0 else 0
+        self.avg_SCL_peak_ion_ratio = total_weighted_scl_variants['peak_ion_ratio'] / total_weight_norm if total_weight_norm > 0 else 0
 
         if self.l_ref_modifier == 'base':
             self.avg_SCL = {'1': self.avg_SCL_1, '0': self.avg_SCL_0, 'Lc': self.avg_SCL_Lc,
@@ -1955,7 +1985,8 @@ class MoltenSaltPDF:
         else:
             self.avg_SCL = {'WSq': self.avg_SCL_WSq, 'alpha': self.avg_SCL_alpha,
                             'cage': self.avg_SCL_cage,
-                            'mfpt_cage': self.avg_SCL_mfpt_cage}[self.l_ref_modifier]
+                            'mfpt_cage': self.avg_SCL_mfpt_cage,
+                            'peak_ion_ratio': self.avg_SCL_peak_ion_ratio}[self.l_ref_modifier]
 
         self.plot_data.append({'avg_SCL': self.avg_SCL})
         print(f"Average SCL (b_PH={self.b_ph_modifier}, L_ref={self.l_ref_modifier}): {self.avg_SCL:.4f} A")
@@ -2521,28 +2552,93 @@ class PDFAnalyzer:
             settings.append(merged)
         return settings
 
+    @staticmethod
+    def _summary_analysis_key(group):
+        """Return the settings that require a distinct ``analyze_pdf`` call.
+
+        A single analysis calculates every L_ref variant for its selected
+        b_PH modifier.  Therefore, settings that differ only by
+        ``l_ref_modifier`` can share one calculation.
+        """
+        factors = group['b_ph_factors']
+        return (
+            None if factors is None else frozenset(factors),
+            group['b_ph_modifier'],
+        )
+
+    @staticmethod
+    def _selected_average_scl(salt):
+        """Return the already calculated average selected on ``salt``."""
+        if salt.l_ref_modifier == 'base':
+            return {
+                '1': salt.avg_SCL_1,
+                '0': salt.avg_SCL_0,
+                'Lc': salt.avg_SCL_Lc,
+                'Lq': salt.avg_SCL_Lq,
+                'Oa': salt.avg_SCL_Oa,
+            }[salt.b_ph_modifier]
+        return {
+            'WSq': salt.avg_SCL_WSq,
+            'alpha': salt.avg_SCL_alpha,
+            'cage': salt.avg_SCL_cage,
+            'mfpt_cage': salt.avg_SCL_mfpt_cage,
+            'peak_ion_ratio': salt.avg_SCL_peak_ion_ratio,
+        }[salt.l_ref_modifier]
+
     def analyze_all(self):
         settings = self._resolved_summary_settings()
-        self.summary_runs = []
+        self.summary_runs = [
+            {'label': group['label'], 'deviations': {}}
+            for group in settings
+        ]
         multiple_groups = len(settings) > 1
 
-        for group in settings:
-            deviations = {}
-            for index, salt in enumerate(self.salts):
+        # Group settings that can use one calculation.  The common case is a
+        # sweep of L_ref choices (as configured in main), for which one
+        # ``analyze_pdf`` call already produces base, WSq, alpha, cage,
+        # MFPT-cage, and peak/ion-ratio averages. Keep the final setting's group last so the
+        # per-salt plots retain the same active settings as before.
+        analysis_groups = {}
+        for group_index, group in enumerate(settings):
+            key = self._summary_analysis_key(group)
+            analysis_groups.setdefault(key, []).append((group_index, group))
+        final_key = self._summary_analysis_key(settings[-1])
+        grouped_settings = [
+            members for key, members in analysis_groups.items() if key != final_key
+        ] + [analysis_groups[final_key]]
+
+        for index, salt in enumerate(self.salts):
+            for members in grouped_settings:
+                # The last member supplies the active curve retained for the
+                # per-salt plot; the completed calculation is then reused by
+                # all members of this compatible group.
+                _, active_group = members[-1]
                 salt.configure_analysis_options(
-                    group['b_ph_factors'],
-                    group['b_ph_modifier'],
-                    group['l_ref_modifier'],
+                    active_group['b_ph_factors'],
+                    active_group['b_ph_modifier'],
+                    active_group['l_ref_modifier'],
                 )
                 # A multi-setting sweep has no unambiguous single CSV row;
                 # retain its values in summary_runs rather than duplicating
                 # output rows that lack a setting label.
                 salt.analyze_pdf(save_results=not multiple_groups)
-                if salt.scl_bc > 0:
-                    deviations[index] = ((salt.avg_SCL - salt.scl_bc) / salt.scl_bc) * 100
-                if self.save_plot_data and (not multiple_groups or group is settings[-1]):
-                    salt.save_plot_data()
-            self.summary_runs.append({'label': group['label'], 'deviations': deviations})
+
+                for group_index, group in members:
+                    salt.configure_analysis_options(
+                        group['b_ph_factors'],
+                        group['b_ph_modifier'],
+                        group['l_ref_modifier'],
+                    )
+                    avg_scl = self._selected_average_scl(salt)
+                    if salt.scl_bc > 0:
+                        self.summary_runs[group_index]['deviations'][index] = (
+                            (avg_scl - salt.scl_bc) / salt.scl_bc
+                        ) * 100
+
+            # The final setting remains active on the salt, matching the
+            # previous behavior for optional plot and plot-data output.
+            if self.save_plot_data:
+                salt.save_plot_data()
 
     def plot_all(self):
         for salt in self.salts:
@@ -2724,11 +2820,14 @@ def main():
         plot_summary=True,
         image_formats='png',  # 'png', 'pdf', or 'both'
         summary_settings = [
-            {'label': 'Base',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'base'},
-            {'label': 'WSq',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'WSq'},
-            {'label': 'alpha',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'alpha'},
-            {'label': 'Cage',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
-            {'label': 'MFPT Cage',    'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'mfpt_cage'},
+            # {'label': 'Base',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'base'},
+            # {'label': 'WSq',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'WSq'},
+            # {'label': 'alpha',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'alpha'},
+            # {'label': 'Cage',           'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
+            # {'label': 'MFPT Cage',    'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'mfpt_cage'},
+            {'label': 'Ion Ratio', 'b_ph_factors': {}, 'b_ph_modifier': '1', 'l_ref_modifier': 'peak_ion_ratio'},
+            {'label': 'Ion Ratio-Relaxation', 'b_ph_factors': {'relaxation'}, 'b_ph_modifier': '1', 'l_ref_modifier': 'peak_ion_ratio'},
+            {'label': 'Ion Ratio-VDOS', 'b_ph_factors': {}, 'b_ph_modifier': 'L_classical', 'l_ref_modifier': 'peak_ion_ratio'},
             # {'label': 'Cage-Relaxation',    'b_ph_factors': {'relaxation'}, 'b_ph_modifier': '1', 'l_ref_modifier': 'cage'},
             # {'label': 'Cage-VDOS',    'b_ph_factors': {}, 'b_ph_modifier': 'L_classical', 'l_ref_modifier': 'cage'},
             # {'label': 'Cage-Relax-VDOS',    'b_ph_factors': {'relaxation'}, 'b_ph_modifier': 'L_classical', 'l_ref_modifier': 'cage'},
@@ -2749,10 +2848,11 @@ def main():
         b_ph_modifier='1',
         # Active L_ref spatial reference length for the calculation and plots:
         # 'base' (1 Å), 'WSq' (charge screening), 'alpha' (polarizability),
-        # 'cage' (legacy r_min - r_peak), or 'mfpt_cage' (RDF/PMF escape length).
+        # 'cage' (legacy r_min - r_peak), 'mfpt_cage' (RDF/PMF escape length),
+        # or 'peak_ion_ratio' (1 Å × r_peak / summed ionic radii).
         # The MFPT option is intentionally retained alongside the legacy cage
         # model for validation; b_KF still remains in the decay hazard.
-        l_ref_modifier='base',
+        l_ref_modifier='peak_ion_ratio',
     )
 
     # --- Structural Studies (18) ---
